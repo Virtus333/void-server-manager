@@ -1,43 +1,34 @@
+
 services:
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      - VOID_DOMAIN=${VOID_DOMAIN}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      - signaling
+
   signaling:
     build: ./signaling
-    container_name: void-signaling
     restart: unless-stopped
-    environment:
-      - PORT=8080
-    ports:
-      - "8080:8080"
+    expose:
+      - "8080"
 
   coturn:
-    image: coturn/coturn:4.6-alpine
-    container_name: void-coturn
+    image: coturn/coturn:latest
     restart: unless-stopped
-    command: ["-c", "/etc/coturn/turnserver.conf"]
+    network_mode: host
     volumes:
       - ./turnserver.conf:/etc/coturn/turnserver.conf:ro
-    ports:
-      - "3478:3478/tcp"
-      - "3478:3478/udp"
-      - "5349:5349/tcp"
-      - "5349:5349/udp"
-      - "49160-49200:49160-49200/udp"
+    command: ["-c", "/etc/coturn/turnserver.conf"]
 
-  wireguard:
-    image: lscr.io/linuxserver/wireguard:latest
-    container_name: void-wireguard
-    restart: unless-stopped
-    profiles: ["vpn"]
-    cap_add:
-      - NET_ADMIN
-      - SYS_MODULE
-    environment:
-      - PUID=1000
-      - PGID=1000
-      - TZ=Europe/Berlin
-      - PEERS=void-client-1
-    ports:
-      - "51820:51820/udp"
-    volumes:
-      - ./wg-config:/config
-    sysctls:
-      - net.ipv4.conf.all.src_valid_mark=1
+volumes:
+  caddy_data:
+  caddy_config:
