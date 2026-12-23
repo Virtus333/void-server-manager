@@ -1,4 +1,4 @@
-name: Build Void All-in-One ZIP
+name: Build Void Docker-Free Windows Bundle
 
 on:
   push:
@@ -15,54 +15,57 @@ jobs:
         with:
           python-version: "3.12"
 
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.22"
+
+      - name: Native turnserver.exe bauen (Go / Pion TURN)
+        working-directory: native/turnserver
+        run: |
+          go mod init void-turnserver
+          go get github.com/pion/turn/v3
+          go build -ldflags="-s -w" -o ..\..\bundle\bin\turnserver.exe main.go
+
+      - name: Caddy.exe fuer Windows herunterladen (wss:// + TLS)
+        run: |
+          New-Item -ItemType Directory -Force -Path bundle\bin | Out-Null
+          Invoke-WebRequest -Uri "https://caddyserver.com/api/download?os=windows&arch=amd64" -OutFile "bundle\bin\caddy.exe"
+          Copy-Item native\Caddyfile bundle\Caddyfile
+
       - name: Void Server Manager EXE bauen
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt pyinstaller
           pyinstaller --noconsole --onefile --name VoidServerManager app.py
+          Copy-Item dist\VoidServerManager.exe bundle\VoidServerManager.exe
 
-      - name: Inno Setup installieren & Setup-EXE bauen
+      - name: Anleitung beilegen
         run: |
-          choco install innosetup -y
-          & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" installer.iss
-
-      - name: All-in-One Bundle erstellen
-        run: |
-          mkdir bundle
-          copy installer_out\VoidServerManager-Setup.exe bundle\2_VoidServerManager-Setup.exe
-          Invoke-WebRequest -Uri "https://desktop.docker.com/win/main/amd64/Docker%20Desktop%20Installer.exe" -OutFile "bundle\1_DockerDesktopInstaller.exe"
           @"
-          VOID SERVER – SCHNELLSTART (3 SCHRITTE, MIT WSS/TLS)
-          =====================================================
+          VOID SERVER - DOCKER-FREI (WSS + STUN/TURN)
+          ===========================================
 
-          1. ZUERST starten:
-             Doppelklick auf "1_DockerDesktopInstaller.exe"
-             -> Installieren, Windows bei Aufforderung neu starten.
-             -> Docker Desktop starten und warten, bis unten links "Engine running" steht.
+          KEIN Docker Desktop, KEIN WSL2, KEIN Neustart noetig!
 
-          2. DANACH starten:
-             Doppelklick auf "2_VoidServerManager-Setup.exe"
-             -> Installieren und öffnen.
+          1. ROUTER-PORTS AN DIESEN PC WEITERLEITEN:
+             - 80 (TCP)          -> Let's Encrypt Zertifikat
+             - 443 (TCP)         -> WSS Signaling
+             - 3478 (UDP)        -> STUN / TURN
+             - 49160-49200 (UDP) -> TURN Media-Relay
 
-          3. DOMAIN & ROUTER (FÜR WSS / TLS PFLICHT):
-             - Im Router diese Ports an diesen Windows-PC weiterleiten:
-               * 80 (TCP)  -> Let's Encrypt Zertifikat
-               * 443 (TCP) -> WSS Signaling
-               * 3478 (TCP + UDP) -> STUN/TURN
-               * 49160-49200 (UDP) -> TURN Media-Relay
-             - Im Void Server Manager (Tab 1) deine Domain eintragen
-               (z. B. void.deinedomain.de oder eine DuckDNS-Domain).
-             - Die Datei "server\.env" im Server-Ordner prüfen/anlegen mit:
-               VOID_DOMAIN=deine-domain.de
+          2. STARTEN:
+             Doppelklick auf "VoidServerManager.exe"
+             -> Domain eintragen (z. B. void.deinedomain.de)
+             -> Oeffentliche IP & TURN-Passwort eintragen
+             -> "Server starten" klicken.
 
-          4. SERVER STARTEN & HANDY VERBINDEN:
-             - Im Void Server Manager Tab 2: "Server starten" klicken.
-             - In der Void Android-App als Signaling-URL eintragen:
-               wss://deine-domain.de
+          3. HANDY VERBINDEN:
+             In der Void App als Signaling-URL eintragen:
+             wss://deine-domain.de
           "@ | Out-File -FilePath "bundle\0_LIESMICH_ANLEITUNG.txt" -Encoding UTF8
 
-      - name: Alles als eine ZIP hochladen
+      - name: Als eine ZIP hochladen
         uses: actions/upload-artifact@v4
         with:
-          name: VoidServer-AllInOne-Windows
+          name: VoidServer-DockerFree-Windows
           path: bundle/*
