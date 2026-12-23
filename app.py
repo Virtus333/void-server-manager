@@ -1,379 +1,172 @@
-import json
 import os
-import secrets
-import socket
 import subprocess
+import sys
 import threading
 import tkinter as tk
-from tkinter import filedialog, messagebox
-import customtkinter as ctk
-import qrcode
+from pathlib import Path
+from tkinter import messagebox, scrolledtext, ttk
 
-ctk.set_appearance_mode("dark")
-ctk.set_default_color_theme("blue")
-
-APP_NAME = "Void Server Manager"
-BASE_DIR = os.path.join(os.path.expanduser("~"), "VoidServer")
-CONFIG_FILE = os.path.join(BASE_DIR, "manager-config.json")
-
-SIGNALING_PACKAGE_JSON = """{
-  "name": "void-signaling",
-  "version": "1.0.0",
-  "private": true,
-  "dependencies": {
-    "ws": "^8.18.0"
-  }
-}
-"""
-
-SIGNALING_DOCKERFILE = """FROM node:22-alpine
-WORKDIR /app
-COPY package.json ./
-RUN npm ci --omit=dev
-COPY server.js ./
-EXPOSE 8080
-CMD ["node", "server.js"]
-"""
-
-SIGNALING_SERVER_JS = """const WebSocket = require("ws");
-const PORT = Number(process.env.PORT || 8080);
-const rooms = new Map();
-const wss = new WebSocket.Server({ port: PORT, path: "/signal" });
-
-function leaveRoom(ws) {
-  const roomId = ws.roomId;
-  if (!roomId || !rooms.has(roomId)) return;
-  const peers = rooms.get(roomId);
-  peers.delete(ws);
-  if (peers.size === 0) rooms.delete(roomId);
-}
-
-wss.on("connection", (ws) => {
-  ws.on("message", (raw) => {
-    let msg;
-    try { msg = JSON.parse(raw.toString()); } catch { return; }
-    if (msg.type === "join" && typeof msg.room === "string") {
-      leaveRoom(ws);
-      ws.roomId = msg.room;
-      if (!rooms.has(msg.room)) rooms.set(msg.room, new Set());
-      rooms.get(msg.room).add(ws);
-      ws.send(JSON.stringify({ type: "joined", room: msg.room, peers: rooms.get(msg.room).size }));
-      return;
-    }
-    if (ws.roomId && rooms.has(ws.roomId)) {
-      const payload = JSON.stringify(msg);
-      for (const peer of rooms.get(ws.roomId)) {
-        if (peer !== ws && peer.readyState === WebSocket.OPEN) peer.send(payload);
-      }
-    }
-  });
-  ws.on("close", () => leaveRoom(ws));
-  ws.on("error", () => leaveRoom(ws));
-});
-console.log(`Void signaling listening on :${PORT}/signal`);
-"""
-
-COMPOSE_TEMPLATE = """services:
-  signaling:
-    build: ./signaling
-    container_name: void-signaling
-    restart: unless-stopped
-    environment:
-      - PORT={sig_port}
-    ports:
-      - "{sig_port}:{sig_port}"
-
-  coturn:
-    image: coturn/coturn:4.6-alpine
-    container_name: void-coturn
-    restart: unless-stopped
-    command: ["-c", "/etc/coturn/turnserver.conf"]
-    volumes:
-      - ./turnserver.conf:/etc/coturn/turnserver.conf:ro
-    ports:
-      - "3478:3478/tcp"
-      - "3478:3478/udp"
-      - "5349:5349/tcp"
-      - "5349:5349/udp"
-      - "49160-49200:49160-49200/udp"
-
-  wireguard:
-    image: lscr.io/linuxserver/wireguard:latest
-    container_name: void-wireguard
-    restart: unless-stopped
-    profiles: ["vpn"]
-    cap_add:
-      - NET_ADMIN
-      - SYS_MODULE
-    environment:
-      - PUID=1000
-      - PGID=1000
-      - TZ=Europe/Berlin
-      - PEERS=void-client-1
-    ports:
-      - "{vpn_port}:51820/udp"
-    volumes:
-      - ./wg-config:/config
-    sysctls:
-      - net.ipv4.conf.all.src_valid_mark=1
-"""
+PROCESSES: list[tuple[str, subprocess.Popen]] = []
+LOCK = threading.Lock()
 
 
-def get_lan_ip():
-    try:
-        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        s.connect(("8.8.8.8", 80))
-        ip = s.getsockname()[0]
-        s.close()
-        return ip
-    except Exception:
-        return "127.0.0.1"
+def get_base_dir() -> Path:
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parent
 
 
-class VoidServerManager(ctk.CTk):
-    def __init__(self):
+class VoidManagerApp(tk.Tk):
+    def __init__(self) -> None:
         super().__init__()
-        os.makedirs(BASE_DIR, exist_ok=True)
-        self.title(f"{APP_NAME} – All-in-One Server & Pairing")
-        self.geometry("980x740")
-        self.cfg = self._load_cfg()
-        self.qr_img = None
+        self.title("Void Server Manager (Docker-frei)")
+        self.geometry("760x520")
 
-        header = ctk.CTkFrame(self, fg_color="#111827", corner_radius=0)
-        header.pack(fill="x")
-        ctk.CTkLabel(header, text="Void Server Manager", font=ctk.CTkFont(size=22, weight="bold")).pack(anchor="w", padx=20, pady=(12, 2))
-        ctk.CTkLabel(header, text="Signaling + coturn (STUN/TURN) + optional WireGuard + Pairing für de.voidmessenger.app", text_color="#9CA3AF").pack(anchor="w", padx=20, pady=(0, 12))
+        self.domain_var = tk.StringVar(value="")
+        self.ip_var = tk.StringVar(value="")
+        self.user_var = tk.StringVar(value="void")
+        self.pass_var = tk.StringVar(value="changeme-turn-pass")
 
-        self.tabs = ctk.CTkTabview(self)
-        self.tabs.pack(fill="both", expand=True, padx=16, pady=12)
+        self._build_ui()
+        self.protocol("WM_DELETE_WINDOW", self.on_close)
 
-        self.t_setup = self.tabs.add("1. Setup & Hilfe")
-        self.t_run = self.tabs.add("2. Server Starten")
-        self.t_pair = self.tabs.add("3. QR & JSON Export")
+    def _build_ui(self) -> None:
+        top = ttk.Frame(self, padding=12)
+        top.pack(fill="x")
 
-        self._build_setup()
-        self._build_run()
-        self._build_pair()
+        ttk.Label(top, text="Domain (wss://):").grid(row=0, column=0, sticky="w", pady=4)
+        ttk.Entry(top, textvariable=self.domain_var, width=36).grid(row=0, column=1, sticky="w", padx=6)
 
-    def _load_cfg(self):
-        lan_ip = get_lan_ip()
-        defaults = {
-            "host_ip": lan_ip,
-            "sig_port": 8080,
-            "turn_port": 3478,
-            "turn_user": "void",
-            "turn_secret": secrets.token_hex(12),
-            "vpn_enabled": False,
-            "vpn_port": 51820,
-        }
-        if os.path.exists(CONFIG_FILE):
-            try:
-                with open(CONFIG_FILE, "r", encoding="utf-8") as f:
-                    defaults.update(json.load(f))
-            except Exception:
-                pass
-        return defaults
+        ttk.Label(top, text="Public IP:").grid(row=0, column=2, sticky="w", pady=4)
+        ttk.Entry(top, textvariable=self.ip_var, width=22).grid(row=0, column=3, sticky="w", padx=6)
 
-    def _save_cfg(self):
-        self.cfg.update({
-            "host_ip": self.host_entry.get().strip() or get_lan_ip(),
-            "sig_port": int(self.sig_port_entry.get().strip() or 8080),
-            "turn_port": int(self.turn_port_entry.get().strip() or 3478),
-            "turn_user": self.turn_user_entry.get().strip() or "void",
-            "turn_secret": self.turn_secret_entry.get().strip() or secrets.token_hex(12),
-            "vpn_enabled": bool(self.vpn_switch.get()),
-            "vpn_port": int(self.vpn_port_entry.get().strip() or 51820),
-        })
-        with open(CONFIG_FILE, "w", encoding="utf-8") as f:
-            json.dump(self.cfg, f, indent=2)
+        ttk.Label(top, text="TURN User:").grid(row=1, column=0, sticky="w", pady=4)
+        ttk.Entry(top, textvariable=self.user_var, width=36).grid(row=1, column=1, sticky="w", padx=6)
 
-    def _help(self, parent, text):
-        f = ctk.CTkFrame(parent, fg_color="#1F2937", corner_radius=8)
-        f.pack(fill="x", padx=12, pady=(6, 10))
-        ctk.CTkLabel(f, text=text, justify="left", wraplength=900, text_color="#E5E7EB").pack(anchor="w", padx=12, pady=10)
+        ttk.Label(top, text="TURN Pass:").grid(row=1, column=2, sticky="w", pady=4)
+        ttk.Entry(top, textvariable=self.pass_var, width=22, show="*").grid(row=1, column=3, sticky="w", padx=6)
 
-    def _build_setup(self):
-        self._help(
-            self.t_setup,
-            "Hilfe: Trage die IP/Domain ein, unter der dein Server erreichbar ist (LAN-IP für Tests, öffentliche IP/Domain für Internet). "
-            "Klicke auf 'Stack-Dateien schreiben', danach im Tab 2 auf 'Server starten (Docker)'."
+        btns = ttk.Frame(self, padding=(12, 0, 12, 8))
+        btns.pack(fill="x")
+
+        self.btn_start = ttk.Button(btns, text="Server starten", command=self.start_stack)
+        self.btn_start.pack(side="left", padx=(0, 8))
+
+        self.btn_stop = ttk.Button(btns, text="Server stoppen", command=self.stop_stack, state="disabled")
+        self.btn_stop.pack(side="left", padx=(0, 8))
+
+        self.btn_status = ttk.Button(btns, text="Status", command=self.show_status)
+        self.btn_status.pack(side="left")
+
+        self.log_box = scrolledtext.ScrolledText(self, wrap="word", height=22, state="disabled")
+        self.log_box.pack(fill="both", expand=True, padx=12, pady=(0, 12))
+
+    def log(self, msg: str) -> None:
+        def _append() -> None:
+            self.log_box.configure(state="normal")
+            self.log_box.insert("end", msg + "\n")
+            self.log_box.see("end")
+            self.log_box.configure(state="disabled")
+
+        self.after(0, _append)
+
+    def _spawn(self, name: str, cmd: list[str], cwd: Path, env: dict[str, str]) -> None:
+        creationflags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+        proc = subprocess.Popen(
+            cmd,
+            cwd=str(cwd),
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            creationflags=creationflags,
         )
-        grid = ctk.CTkFrame(self.t_setup, fg_color="transparent")
-        grid.pack(fill="x", padx=16, pady=8)
+        with LOCK:
+            PROCESSES.append((name, proc))
 
-        def add_row(r, label, val, show=None):
-            ctk.CTkLabel(grid, text=label).grid(row=r, column=0, sticky="w", pady=6)
-            e = ctk.CTkEntry(grid, width=380, show=show or "")
-            e.grid(row=r, column=1, sticky="w", padx=12, pady=6)
-            e.insert(0, str(val))
-            return e
+        def _reader() -> None:
+            assert proc.stdout is not None
+            for line in proc.stdout:
+                self.log(f"[{name}] {line.rstrip()}")
+            self.log(f"[{name}] beendet (Code {proc.returncode})")
 
-        self.host_entry = add_row(0, "Server-IP / Domain:", self.cfg["host_ip"])
-        self.sig_port_entry = add_row(1, "Signaling-Port (WS):", self.cfg["sig_port"])
-        self.turn_port_entry = add_row(2, "STUN/TURN-Port:", self.cfg["turn_port"])
-        self.turn_user_entry = add_row(3, "TURN-Benutzer:", self.cfg["turn_user"])
-        self.turn_secret_entry = add_row(4, "TURN-Secret:", self.cfg["turn_secret"])
-        self.vpn_port_entry = add_row(5, "WireGuard-Port (UDP):", self.cfg["vpn_port"])
+        threading.Thread(target=_reader, daemon=True).start()
 
-        self.vpn_switch = ctk.CTkSwitch(self.t_setup, text="Optionales WireGuard-VPN im Stack aktivieren")
-        self.vpn_switch.pack(anchor="w", padx=16, pady=12)
-        if self.cfg["vpn_enabled"]:
-            self.vpn_switch.select()
+    def start_stack(self) -> None:
+        domain = self.domain_var.get().strip()
+        ip = self.ip_var.get().strip()
+        user = self.user_var.get().strip()
+        password = self.pass_var.get().strip()
 
-        ctk.CTkButton(self.t_setup, text="Stack-Dateien schreiben & weiter →", fg_color="#059669", command=self._write_stack_and_next).pack(anchor="e", padx=16, pady=16)
+        if not domain or not ip or not user or not password:
+            messagebox.showwarning("Fehlende Daten", "Bitte Domain, Public IP, TURN User und Passwort ausfüllen.")
+            return
 
-    def _write_stack_files(self):
-        self._save_cfg()
-        sig_dir = os.path.join(BASE_DIR, "signaling")
-        os.makedirs(sig_dir, exist_ok=True)
-        with open(os.path.join(sig_dir, "package.json"), "w", encoding="utf-8") as f:
-            f.write(SIGNALING_PACKAGE_JSON)
-        with open(os.path.join(sig_dir, "Dockerfile"), "w", encoding="utf-8") as f:
-            f.write(SIGNALING_DOCKERFILE)
-        with open(os.path.join(sig_dir, "server.js"), "w", encoding="utf-8") as f:
-            f.write(SIGNALING_SERVER_JS)
+        base = get_base_dir()
+        bin_dir = base / "bin"
+        caddy_exe = bin_dir / "caddy.exe"
+        turn_exe = bin_dir / "turnserver.exe"
+        signal_exe = bin_dir / "signaling.exe"
+        caddyfile = base / "Caddyfile"
 
-        turn_conf = (
-            f"listening-port={self.cfg['turn_port']}\n"
-            "tls-listening-port=5349\n"
-            "fingerprint\nlt-cred-mech\nuse-auth-secret\n"
-            f"static-auth-secret={self.cfg['turn_secret']}\n"
-            "realm=void.local\nmin-port=49160\nmax-port=49200\nno-cli\n"
-        )
-        with open(os.path.join(BASE_DIR, "turnserver.conf"), "w", encoding="utf-8") as f:
-            f.write(turn_conf)
+        for p in (caddy_exe, turn_exe, signal_exe, caddyfile):
+            if not p.exists():
+                messagebox.showerror("Datei fehlt", f"Nicht gefunden:\n{p}")
+                return
 
-        compose = COMPOSE_TEMPLATE.format(
-            sig_port=self.cfg["sig_port"],
-            vpn_port=self.cfg["vpn_port"],
-        )
-        with open(os.path.join(BASE_DIR, "docker-compose.yml"), "w", encoding="utf-8") as f:
-            f.write(compose)
+        self.stop_stack(quiet=True)
 
-    def _write_stack_and_next(self):
-        self._write_stack_files()
-        self._log(f"[OK] Stack geschrieben in {BASE_DIR}")
-        self.tabs.set("2. Server Starten")
+        env_sig = os.environ.copy()
+        env_sig["PORT"] = "8080"
+        self._spawn("signaling", [str(signal_exe)], bin_dir, env_sig)
 
-    def _build_run(self):
-        self._help(
-            self.t_run,
-            "Steuerung: Startet Signaling + coturn (und optional WireGuard) über Docker Desktop / Docker Engine. "
-            "Mit 'Ports prüfen' testest du direkt die Erreichbarkeit."
-        )
-        btns = ctk.CTkFrame(self.t_run, fg_color="transparent")
-        btns.pack(fill="x", padx=16, pady=6)
-        ctk.CTkButton(btns, text="Server starten", fg_color="#059669", command=self._start_stack).pack(side="left", padx=(0, 8))
-        ctk.CTkButton(btns, text="Server stoppen", fg_color="#DC2626", command=self._stop_stack).pack(side="left", padx=8)
-        ctk.CTkButton(btns, text="Status", command=lambda: self._compose_async(["ps"])).pack(side="left", padx=8)
-        ctk.CTkButton(btns, text="Ports prüfen", fg_color="#2563EB", command=self._check_ports_async).pack(side="left", padx=8)
+        env_turn = os.environ.copy()
+        env_turn["PUBLIC_IP"] = ip
+        env_turn["TURN_USER"] = user
+        env_turn["TURN_PASS"] = password
+        env_turn["TURN_REALM"] = domain
+        self._spawn("turnserver", [str(turn_exe)], bin_dir, env_turn)
 
-        self.log_box = ctk.CTkTextbox(self.t_run, height=430)
-        self.log_box.pack(fill="both", expand=True, padx=16, pady=10)
+        env_caddy = os.environ.copy()
+        env_caddy["VOID_DOMAIN"] = domain
+        self._spawn("caddy", [str(caddy_exe), "run", "--config", str(caddyfile)], base, env_caddy)
 
-    def _log(self, msg):
-        self.log_box.insert(tk.END, msg + "\n")
-        self.log_box.see(tk.END)
+        self.btn_start.configure(state="disabled")
+        self.btn_stop.configure(state="normal")
+        self.log(f"[OK] Gestartet. In der Void-App nutzen: wss://{domain}/signal")
 
-    def _compose_async(self, args):
-        self._write_stack_files()
-        cmd = ["docker", "compose"]
-        if self.cfg["vpn_enabled"] and args[0] == "up":
-            cmd += ["--profile", "vpn"]
-        cmd += args
+    def stop_stack(self, quiet: bool = False) -> None:
+        with LOCK:
+            items = list(PROCESSES)
+            PROCESSES.clear()
 
-        def worker():
-            try:
-                res = subprocess.run(cmd, cwd=BASE_DIR, capture_output=True, text=True, timeout=300)
-                out = (res.stdout or "") + (res.stderr or "")
-                self.after(0, lambda: self._log(f"[{' '.join(cmd)} -> {res.returncode}]\n{out}"))
-            except Exception as e:
-                self.after(0, lambda: self._log(f"[FEHLER] {e}"))
-
-        threading.Thread(target=worker, daemon=True).start()
-
-    def _start_stack(self):
-        self._compose_async(["up", "-d", "--build"])
-
-    def _stop_stack(self):
-        self._compose_async(["down"])
-
-    def _check_ports_async(self):
-        self._save_cfg()
-        host = self.cfg["host_ip"]
-        ports = [self.cfg["sig_port"], self.cfg["turn_port"]]
-
-        def worker():
-            lines = []
-            for p in ports:
+        for name, proc in items:
+            if proc.poll() is None:
+                proc.terminate()
                 try:
-                    with socket.create_connection((host, int(p)), timeout=3):
-                        lines.append(f"[OK] {host}:{p}/tcp erreichbar")
-                except Exception as e:
-                    lines.append(f"[FAIL] {host}:{p}/tcp -> {e}")
-            self.after(0, lambda: self._log("\n".join(lines)))
+                    proc.wait(timeout=4)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                if not quiet:
+                    self.log(f"[OK] {name} gestoppt")
 
-        threading.Thread(target=worker, daemon=True).start()
+        self.btn_start.configure(state="normal")
+        self.btn_stop.configure(state="disabled")
 
-    def _build_pair(self):
-        self._help(self.t_pair, "Scanne den QR-Code in de.voidmessenger.app oder exportiere void-client-config.json.")
-        btns = ctk.CTkFrame(self.t_pair, fg_color="transparent")
-        btns.pack(fill="x", padx=16, pady=6)
-        ctk.CTkButton(btns, text="Aktualisieren", command=self._refresh_pair).pack(side="left", padx=(0, 8))
-        ctk.CTkButton(btns, text="JSON speichern", fg_color="#059669", command=self._save_json).pack(side="left", padx=8)
+    def show_status(self) -> None:
+        with LOCK:
+            if not PROCESSES:
+                self.log("[INFO] Keine Serverprozesse aktiv.")
+                return
+            for name, proc in PROCESSES:
+                state = "läuft" if proc.poll() is None else f"gestoppt ({proc.returncode})"
+                self.log(f"[STATUS] {name}: {state}")
 
-        body = ctk.CTkFrame(self.t_pair, fg_color="transparent")
-        body.pack(fill="both", expand=True, padx=16, pady=8)
-
-        self.json_box = ctk.CTkTextbox(body, width=540)
-        self.json_box.pack(side="left", fill="both", expand=True, padx=(0, 12))
-
-        qr_frame = ctk.CTkFrame(body, width=260)
-        qr_frame.pack(side="right", fill="y")
-        self.qr_label = ctk.CTkLabel(qr_frame, text="")
-        self.qr_label.pack(padx=16, pady=20)
-        self._refresh_pair()
-
-    def _payload(self):
-        self._save_cfg()
-        h = self.cfg["host_ip"]
-        return {
-            "app": "de.voidmessenger.app",
-            "version": 1,
-            "signalingUrl": f"ws://{h}:{self.cfg['sig_port']}/signal",
-            "iceServers": [
-                {"urls": [f"stun:{h}:{self.cfg['turn_port']}"]},
-                {
-                    "urls": [f"turn:{h}:{self.cfg['turn_port']}?transport=udp"],
-                    "username": self.cfg["turn_user"],
-                    "credential": self.cfg["turn_secret"],
-                },
-            ],
-            "vpnOverlay": {
-                "enabled": self.cfg["vpn_enabled"],
-                "endpoint": f"{h}:{self.cfg['vpn_port']}",
-            },
-        }
-
-    def _refresh_pair(self):
-        data = self._payload()
-        self.json_box.delete("1.0", tk.END)
-        self.json_box.insert(tk.END, json.dumps(data, indent=2))
-        qr = qrcode.QRCode(box_size=5, border=2)
-        qr.add_data(json.dumps(data, separators=(",", ":")))
-        qr.make(fit=True)
-        img = qr.make_image(fill_color="black", back_color="white").convert("RGB")
-        self.qr_img = ctk.CTkImage(light_image=img, dark_image=img, size=(220, 220))
-        self.qr_label.configure(image=self.qr_img)
-
-    def _save_json(self):
-        data = self._payload()
-        p = filedialog.asksaveasfilename(defaultextension=".json", initialfile="void-client-config.json")
-        if p:
-            with open(p, "w", encoding="utf-8") as f:
-                json.dump(data, f, indent=2)
-            messagebox.showinfo(APP_NAME, f"Gespeichert:\n{p}")
+    def on_close(self) -> None:
+        self.stop_stack(quiet=True)
+        self.destroy()
 
 
 if __name__ == "__main__":
-    VoidServerManager().mainloop()
+    VoidManagerApp().mainloop()
+
