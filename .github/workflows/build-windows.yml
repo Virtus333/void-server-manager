@@ -19,53 +19,46 @@ jobs:
         with:
           go-version: "1.22"
 
-      - name: Native turnserver.exe bauen (Go / Pion TURN)
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Ordnerstruktur vorbereiten
+        run: |
+          New-Item -ItemType Directory -Force -Path bundle\bin | Out-Null
+          Copy-Item native\Caddyfile bundle\Caddyfile
+
+      - name: turnserver.exe bauen
         working-directory: native/turnserver
         run: |
           go mod init void-turnserver
           go get github.com/pion/turn/v3
           go build -ldflags="-s -w" -o ..\..\bundle\bin\turnserver.exe main.go
 
-      - name: Caddy.exe fuer Windows herunterladen (wss:// + TLS)
+      - name: signaling.exe bauen
+        working-directory: native/signaling
         run: |
-          New-Item -ItemType Directory -Force -Path bundle\bin | Out-Null
-          Invoke-WebRequest -Uri "https://caddyserver.com/api/download?os=windows&arch=amd64" -OutFile "bundle\bin\caddy.exe"
-          Copy-Item native\Caddyfile bundle\Caddyfile
+          npm ci --omit=dev
+          npm install --no-save @yao-pkg/pkg
+          npx pkg server.js --targets node18-win-x64 --output ..\..\bundle\bin\signaling.exe
 
-      - name: Void Server Manager EXE bauen
+      - name: caddy.exe laden
+        run: |
+          Invoke-WebRequest -Uri "https://caddyserver.com/api/download?os=windows&arch=amd64" -OutFile "bundle\bin\caddy.exe"
+
+      - name: VoidServerManager.exe bauen
         run: |
           python -m pip install --upgrade pip
-          pip install -r requirements.txt pyinstaller
+          pip install -r requirements.txt
           pyinstaller --noconsole --onefile --name VoidServerManager app.py
           Copy-Item dist\VoidServerManager.exe bundle\VoidServerManager.exe
 
-      - name: Anleitung beilegen
+      - name: ZIP erstellen und hochladen
         run: |
-          @"
-          VOID SERVER - DOCKER-FREI (WSS + STUN/TURN)
-          ===========================================
+          Compress-Archive -Path bundle\* -DestinationPath VoidServer-DockerFree-Windows.zip -Force
+        shell: pwsh
 
-          KEIN Docker Desktop, KEIN WSL2, KEIN Neustart noetig!
-
-          1. ROUTER-PORTS AN DIESEN PC WEITERLEITEN:
-             - 80 (TCP)          -> Let's Encrypt Zertifikat
-             - 443 (TCP)         -> WSS Signaling
-             - 3478 (UDP)        -> STUN / TURN
-             - 49160-49200 (UDP) -> TURN Media-Relay
-
-          2. STARTEN:
-             Doppelklick auf "VoidServerManager.exe"
-             -> Domain eintragen (z. B. void.deinedomain.de)
-             -> Oeffentliche IP & TURN-Passwort eintragen
-             -> "Server starten" klicken.
-
-          3. HANDY VERBINDEN:
-             In der Void App als Signaling-URL eintragen:
-             wss://deine-domain.de
-          "@ | Out-File -FilePath "bundle\0_LIESMICH_ANLEITUNG.txt" -Encoding UTF8
-
-      - name: Als eine ZIP hochladen
-        uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v4
         with:
           name: VoidServer-DockerFree-Windows
-          path: bundle/*
+          path: VoidServer-DockerFree-Windows.zip
