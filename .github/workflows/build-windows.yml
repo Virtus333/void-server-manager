@@ -38,7 +38,7 @@ jobs:
       - name: signaling.exe bauen
         working-directory: native/signaling
         run: |
-          npm ci --omit=dev
+          npm install --omit=dev
           npm install --no-save @yao-pkg/pkg
           npx pkg server.js --targets node18-win-x64 --output ..\..\bundle\bin\signaling.exe
 
@@ -62,3 +62,4 @@ jobs:
         with:
           name: VoidServer-DockerFree-Windows
           path: VoidServer-DockerFree-Windows.zip
+
